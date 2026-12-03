@@ -123,7 +123,7 @@ jobs:
 
           failed=0
           {
-            echo "每周一次，在最新的 DuckDB 上从社区仓库安装 \`duckfn_quantstats\` 并跑一条冒烟查询；这一跑的是 **${version}**。"
+            echo "每周一次，在最新的 DuckDB 上从社区仓库安装 \`duckfn_quantstats\` 并跑一条冒烟查询；这一次跑的是 **${version}**。"
             echo
             echo "| 平台 | 结果 | 日志 |"
             echo "| --- | --- | --- |"
