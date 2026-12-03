@@ -89,13 +89,18 @@ jobs:
   # wasm 产物是单独编的（wasm_eh / wasm_mvp / wasm_threads），缺了它只影响浏览器用户，而上面那三个
   # 平台一个报错都不会有。
   #
+  # 引擎本身跟着 `@duckdb/duckdb-wasm@next` 走（`latest` 还停在 1.5.x），页面里会断言它就是最新稳定版：
+  # 包落后时这一条直接失败，而不是拿旧引擎去验新产物。
+  #
   # 为什么不塞进上面的 matrix：这里要 Playwright + Chromium（安装约一分钟），和「pip 装引擎」
   # 是两套完全不同的依赖，拆开之后失败日志也更干净。
   #
   # The browser half: DuckDB-Wasm INSTALLs from the community repository, LOADs and runs the same
   # smoke query. A CLI install says nothing about the separately-built wasm artifacts (wasm_eh /
   # wasm_mvp / wasm_threads) — those only affect browser users, and the three platforms above would
-  # all stay green while they are missing.
+  # all stay green while they are missing. The engine itself follows `@duckdb/duckdb-wasm@next`
+  # (`latest` still ships 1.5.x) and the page asserts it is the latest stable release, so a lagging
+  # package fails here instead of validating new artifacts on an old engine.
   wasm:
     name: probe (wasm)
     runs-on: ubuntu-24.04
@@ -124,7 +129,12 @@ jobs:
           mkdir -p "$RUNNER_TEMP/wasm"
           cd "$RUNNER_TEMP/wasm"
           npm init -y > /dev/null
-          npm install --no-audit --no-fund playwright @duckdb/duckdb-wasm esbuild > /dev/null
+          # `next` 通道才跟得上 2.0.x：`latest`（1.33.1-dev65）里还是 1.5.4 的引擎，
+          # 用它去加载 2.0.1 的产物等于拿错的引擎验证。
+          #
+          # Only the `next` channel tracks 2.0.x: `latest` (1.33.1-dev65) still carries a 1.5.4 engine,
+          # which would validate the 2.0.1 artifacts on the wrong engine.
+          npm install --no-audit --no-fund playwright @duckdb/duckdb-wasm@next esbuild > /dev/null
           npx playwright install --with-deps chromium
 
       # 页面、探针与打包入口都写在 runner 的临时目录里：这套东西只服务这一条流水线，没必要进仓库。
@@ -145,15 +155,26 @@ jobs:
           <meta charset="utf-8">
           <script type="module">
           const params = new URLSearchParams(location.search);
+          const EXT = params.get('ext');
           const SQL = params.get('sql');
-          const WASM_URL = params.get('url');
+          const EXPECTED_VERSION = params.get('engine');
           const BASE = new URL('./node_modules/@duckdb/duckdb-wasm/dist/', location.href).href;
           window.__smoke = {state: 'running'};
           try {
             const duckdb = await import('./bundle.mjs');
+            // 新包的 bundle 键名从 eh/mvp 改成了 base/threads（threads 还需要 cross-origin isolation，
+            // 普通页面选不到，写在这里只是保证 selectBundle 拿到完整的一组）。
+            //
+            // The new package renamed the bundle keys from eh/mvp to base/threads (threads also needs
+            // cross-origin isolation, so a plain page never selects it; listing it just keeps
+            // selectBundle working with a complete set).
             const bundles = {
-              eh: {mainModule: BASE + 'duckdb-eh.wasm', mainWorker: BASE + 'duckdb-browser-eh.worker.js'},
-              mvp: {mainModule: BASE + 'duckdb-mvp.wasm', mainWorker: BASE + 'duckdb-browser-mvp.worker.js'},
+              base: {mainModule: BASE + 'duckdb-base.wasm', mainWorker: BASE + 'duckdb-browser-base.worker.js'},
+              threads: {
+                mainModule: BASE + 'duckdb-threads.wasm',
+                mainWorker: BASE + 'duckdb-browser-threads.worker.js',
+                pthreadWorker: BASE + 'duckdb-browser-threads.pthread.worker.js',
+              },
             };
             const bundle = await duckdb.selectBundle(bundles);
             // worker 必须用绝对 URL：它从 blob: 里 importScripts，相对路径会解析到 blob: 上。
@@ -165,17 +186,23 @@ jobs:
             await db.instantiate(bundle.mainModule, bundle.pthreadWorker ?? null);
             await db.open({allowUnsignedExtensions: true});
             const conn = await db.connect();
-            // 直接按 URL 加载社区产物，而不是 `INSTALL ... FROM community`：wasm 包自带的引擎版本
-            // （1.5.x）与社区按 DuckDB 版本分的产物目录（1.5.5 / 1.5.6 / 2.0.x）对不上，INSTALL 只会
-            // 去它自己那个版本目录找，测不到我们真正关心的「最新版产物」。`LOAD '<url>'` 是
-            // duckdb-wasm 文档里的扩展加载方式，docs 站点预加载扩展走的也是这一条。
+            // 引擎必须是「最新稳定版」：包落后时在这里直接失败，issue 里就能看出是 wasm 侧没跟上，
+            // 而不是社区缺产物。
             //
-            // Load the community artifact by URL instead of `INSTALL ... FROM community`: the wasm
-            // package's own engine is 1.5.x while the registry's directories are keyed by DuckDB
-            // release (1.5.5 / 1.5.6 / 2.0.x), so INSTALL would look under its own version and never
-            // reach the latest artifacts. `LOAD '<url>'` is the documented DuckDB-Wasm way to load an
-            // extension, and it is what the docs site's preloader does too.
-            await conn.query(`LOAD '${WASM_URL}'`);
+            // The engine has to be the latest stable release; when the package lags, failing here keeps
+            // the issue pointing at the wasm side instead of blaming the registry.
+            const engine = String(Object.values((await conn.query('SELECT version()')).toArray()[0].toJSON())[0]);
+            console.log('engine', engine);
+            if (EXPECTED_VERSION && engine !== `v${EXPECTED_VERSION}`) {
+              throw new Error(`DuckDB-Wasm engine is ${engine}, the latest stable release is v${EXPECTED_VERSION}`);
+            }
+            // 与 CLI 一样走 `INSTALL ... FROM community`：引擎版本对齐之后，DuckDB 自己会去
+            // `v<引擎版本>/wasm_eh/` 目录取产物，缺了就是这个 404。
+            //
+            // Same `INSTALL ... FROM community` path as the CLI: with the engine version aligned, DuckDB
+            // looks under `v<engine version>/wasm_eh/` by itself, and a missing build is that 404.
+            await conn.query(`INSTALL ${EXT} FROM community`);
+            await conn.query(`LOAD ${EXT}`);
             const res = await conn.query(SQL);
             if (res.numRows === 0) throw new Error('the smoke query returned no rows');
             window.__smoke = {state: 'ok', rows: res.numRows};
@@ -187,7 +214,7 @@ jobs:
           cat > probe.mjs <<'JS'
           import { chromium } from 'playwright';
 
-          const url = `http://127.0.0.1:8123/index.html?sql=${encodeURIComponent(process.env.SMOKE_SQL)}&url=${encodeURIComponent(process.env.WASM_URL)}`;
+          const url = `http://127.0.0.1:8123/index.html?ext=${encodeURIComponent(process.env.EXTENSION)}&sql=${encodeURIComponent(process.env.SMOKE_SQL)}&engine=${encodeURIComponent(process.env.EXPECTED_VERSION)}`;
           const browser = await chromium.launch();
           try {
             const page = await browser.newPage();
@@ -205,10 +232,11 @@ jobs:
           }
           JS
 
-      - name: Load the community wasm build in Chromium
+      - name: INSTALL from community, LOAD, smoke query in Chromium
         env:
+          EXTENSION: duckfn_quantstats
           SMOKE_SQL: SELECT count(*) FROM qs_list_translations()
-          WASM_URL: https://community-extensions.duckdb.org/v${{ steps.duckdb.outputs.version }}/wasm_eh/duckfn_quantstats.duckdb_extension.wasm
+          EXPECTED_VERSION: ${{ steps.duckdb.outputs.version }}
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/wasm"
