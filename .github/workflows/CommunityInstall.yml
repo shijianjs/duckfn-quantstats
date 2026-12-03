@@ -1,0 +1,177 @@
+#
+# 社区扩展安装监控：每周拉一次最新版 DuckDB，从社区仓库 `INSTALL` 本扩展、`LOAD` 之后跑一条
+# 无副作用的冒烟查询。装不上（社区还没为这个 DuckDB 版本重建产物、或某个平台缺产物）就开一个 issue，
+# 恢复之后自动关掉它 —— 所以「label 为 community-install 的 open issue」就等于「当前最新 DuckDB 装不上」。
+#
+# 为什么值得单独一条流水线：社区仓库的产物按 DuckDB 版本目录发布，新版本发布后要不要重建、哪个平台
+# 没被重建，本仓库完全看不见。2.0.1 那次就是整个版本的产物都没跟上，直到用户 `INSTALL` 报 404 才发现。
+#
+# 用什么跑：PyPI 上的 `duckdb`（最新稳定版），不是 CLI。它和 CLI 是同一个引擎、吃同一份社区产物，
+# 又能在 ubuntu / macOS / Windows 三个 runner 上用同一条命令装好。
+#
+# Weekly community-install monitor: pull the latest DuckDB from PyPI, `INSTALL` this extension from the
+# community repository, `LOAD` it and run one side-effect-free smoke query. A failure (the registry has
+# not rebuilt for this DuckDB release, or one platform is missing) opens an issue; the issue is closed
+# automatically once an install succeeds again. An open `community-install` issue therefore means
+# "the latest DuckDB cannot install this extension".
+name: community install
+
+on:
+  schedule:
+    # 每周一 06:00 UTC。DuckDB 一般在周中发版，周一这一跑正好把前一周的情况收口。
+    - cron: '0 6 * * 1'
+  # 发版之后想立刻确认社区产物有没有跟上，就 `gh workflow run CommunityInstall.yml`。
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  # 建 issue / 编辑 issue / 关 issue 都用仓库自己的 GITHUB_TOKEN，默认的只读权限不够。
+  #
+  # The repository's own GITHUB_TOKEN creates, edits and closes the issue; the default read-only
+  # permissions are not enough.
+  issues: write
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    name: probe (${{ matrix.runner }})
+    strategy:
+      # 一个平台失败不影响其他平台：issue 里要一次看到全部结论。
+      #
+      # One failing platform must not hide the others: the issue lists every result at once.
+      fail-fast: false
+      matrix:
+        # 社区覆盖的平台远不止这三个，但它们是用户装得最多的；缺产物时基本会一起缺。
+        #
+        # Not every platform the registry builds, but the three users install on most; a missing
+        # version usually misses all of them at once.
+        runner:
+          - ubuntu-24.04
+          - macos-latest
+          - windows-latest
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Install the latest DuckDB
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet --upgrade duckdb
+          python -c 'import duckdb; print("DuckDB", duckdb.__version__)'
+
+      - name: INSTALL from community, LOAD, smoke query
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import duckdb
+
+          con = duckdb.connect()
+          con.execute("INSTALL duckfn_quantstats FROM community")
+          con.execute("LOAD duckfn_quantstats")
+          # 冒烟查询：能算出来就说明产物不只是能下载，还真的加载了、函数也注册到位。
+          #
+          # The smoke query proves the artifact not only downloads but loads and registers its functions.
+          rows = con.execute("SELECT count(*) FROM qs_list_translations()").fetchall()
+          assert rows and rows[0][0], f"smoke query returned nothing: {rows!r}"
+          print(rows)
+          PY
+
+  report:
+    name: issue
+    needs: probe
+    # 探测失败时也要跑：这个 job 就是负责把失败讲清楚的那一环。
+    #
+    # Runs even when the probes fail — explaining the failure is this job's whole point.
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Open, refresh or close the issue
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+
+          # 标题里带 DuckDB 版本：同一版本的反复失败只刷新一个 issue，新版本另起一个。
+          #
+          # The title carries the DuckDB version: repeated failures of the same version refresh one
+          # issue, a new version gets its own.
+          version=$(curl -fsSL https://pypi.org/pypi/duckdb/json | jq -r '.info.version')
+          title="从社区安装 duckfn_quantstats 失败（DuckDB ${version}）"
+          echo "DuckDB ${version}"
+
+          gh label create community-install --force --color B60205 \
+            --description "社区仓库安装检查失败 / community install check failed"
+
+          # 各矩阵任务的结论；job 名取自上面的 matrix（probe (ubuntu-24.04) 之类）。
+          #
+          # Conclusion of every matrix job; the names come from the `matrix` above.
+          gh run view "$GITHUB_RUN_ID" --json jobs \
+            --jq '.jobs[] | select(.name | startswith("probe (")) | [.name, (.conclusion // "unknown"), (.databaseId | tostring)] | @tsv' \
+            > probe.tsv
+          cat probe.tsv
+
+          failed=0
+          {
+            echo "每周一次，在最新的 DuckDB 上从社区仓库安装 \`duckfn_quantstats\` 并跑一条冒烟查询；这一跑的是 **${version}**。"
+            echo
+            echo "| 平台 | 结果 | 日志 |"
+            echo "| --- | --- | --- |"
+            while IFS=$'\t' read -r name conclusion job; do
+              platform="${name#probe (}"
+              platform="${platform%)}"
+              if [ "$conclusion" != "success" ]; then
+                failed=1
+                echo "| ${platform} | ❌ ${conclusion} | [job](${RUN_URL}/job/${job}) |"
+              else
+                echo "| ${platform} | ✅ | [job](${RUN_URL}/job/${job}) |"
+              fi
+            done < probe.tsv
+            echo
+            echo "多半是社区仓库还没为 ${version} 重建产物 ——"
+            echo "\`https://community-extensions.duckdb.org/v${version}/<platform>/duckfn_quantstats.duckdb_extension.gz\` 会 404，"
+            echo "也可能是某个平台的产物单独缺失。修法是发一个新版本、把社区注册表里的 \`repo.ref\` 跟上去"
+            echo "（见仓库里的 \`community-extension/AGENTS.md\`），合并后 main 上的构建会按最新版本重新部署。"
+            echo
+            echo "下一个周一重跑；安装恢复后本工作流会自动关掉这个 issue。"
+          } > body.md
+
+          number=$(gh issue list --label community-install --state open --limit 100 \
+                     --json number,title --jq '.[] | "\(.number)\t\(.title)"' \
+                   | awk -F'\t' -v t="$title" '$2 == t { print $1; exit }')
+
+          if [ "$failed" -eq 1 ]; then
+            if [ -n "$number" ]; then
+              # 同一个版本还在失败：原地刷新 body，不刷评论（否则每周一次提醒，很快就没人看了）。
+              #
+              # Still failing on the same version: refresh the body in place and stay quiet — a weekly
+              # comment would stop being read very quickly.
+              gh issue edit "$number" --body-file body.md
+              echo "refreshed issue #${number}"
+            else
+              gh issue create --title "$title" --body-file body.md --label community-install
+              echo "opened a new issue"
+            fi
+          else
+            # 全部平台通过：把监控留下的 open issue 都关掉 —— 它们描述的问题已经不存在了。
+            #
+            # Everything passes: close the issues this monitor left open, their problem is gone.
+            gh issue list --label community-install --state open --limit 100 \
+              --json number,title --jq '.[] | "\(.number)\t\(.title)"' \
+            | while IFS=$'\t' read -r number title; do
+                [ -n "$number" ] || continue
+                gh issue comment "$number" --body "DuckDB ${version} 上 \`INSTALL duckfn_quantstats FROM community\` 已经可用（${RUN_URL}），关闭这个 issue。"
+                gh issue close "$number" --reason completed
+                echo "closed issue #${number}"
+              done
+          fi
