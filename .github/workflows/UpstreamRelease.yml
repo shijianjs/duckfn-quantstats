@@ -47,14 +47,15 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       PR_NUMBER: ${{ github.event.inputs.pr || github.event.pull_request.number }}
-      # 只放「业务」依赖：能力被包装成 SQL、用户看得见的那几个，多个用空格分隔。
-      # 框架性质的（duckfn、quack-rs、libduckdb-sys）不放 —— 它们升版是修 bug，不改变本扩展
-      # 对外提供什么，跟着发版没有意义。
+      # 只放「主要功能」依赖：扩展对外提供的、升级会改变输出或语义的那几个，多个用空格分隔。
+      # 次要的（打开文件、文件名清洗这类「能用就行」的）与框架性质的（duckfn、quack-rs、
+      # libduckdb-sys）都不跟 —— 它们升版只是修 bug，没必要为此发一个扩展版本。
       #
-      # Business dependencies only: the ones whose capability becomes SQL. Framework crates (duckfn,
-      # quack-rs, libduckdb-sys) stay out — their bumps fix bugs, they do not change what this
-      # extension offers, so they do not warrant an extension release.
-      UPSTREAM_CRATES: quantstats-rs open sanitize-filename
+      # Primary functionality only: the crates whose upgrade changes what this extension renders or
+      # means, space-separated. Secondary helpers (opening a file, sanitising a file name — "good
+      # enough" is enough) and framework crates (duckfn, quack-rs, libduckdb-sys) stay out: their
+      # bumps fix bugs, which is no reason to cut an extension release.
+      UPSTREAM_CRATES: quantstats-rs
     steps:
       - name: Open a tracking issue when one of them moves
         run: |
