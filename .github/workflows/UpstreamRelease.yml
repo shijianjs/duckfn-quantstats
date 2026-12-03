@@ -1,0 +1,154 @@
+#
+# 上游发版跟踪：Dependabot 把本扩展包装的那个上游库升版时，开一个 issue 提醒跟一个扩展版本。
+#
+# 为什么值得单独一条：statrs / kuva / open 这些 crate 就是本扩展的全部价值所在，它们的 minor / patch
+# 常常带着行为或数值变化。Dependabot 的 PR 只会让 CI 变绿，不会提醒「该发一个扩展版本了，社区注册表
+# 里的 ref 也该跟上去」。
+#
+# 触发面与 dependabot-auto-merge.yml 相同：用 `pull_request_target`（Dependabot 触发的 `pull_request`
+# 工作流只拿到只读 token，而这里要写 issue）。它**不** checkout PR 代码，只读 `gh pr diff` 的文本，
+# 所以没有把不可信代码带进带写权限的作业里。
+#
+# Tracks upstream releases: when Dependabot bumps the library this extension wraps, open an issue
+# reminding us to follow it with an extension release. Same trigger surface as dependabot-auto-merge.yml
+# (`pull_request_target`, for the write token); it never checks out the pull request's code, it only
+# reads `gh pr diff` and writes an issue.
+name: Upstream release tracker
+
+on:
+  pull_request_target:
+    types:
+      - opened
+      - reopened
+      - synchronize
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "Pull request number to inspect"
+        required: true
+
+permissions:
+  contents: read
+  pull-requests: read
+  # 建 issue、查已有 issue、建 label 都用这个仓库自己的 GITHUB_TOKEN。
+  #
+  # Opening the issue, listing existing ones and creating the label all use the repository's own token.
+  issues: write
+
+concurrency:
+  group: upstream-release-${{ github.event.inputs.pr || github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  track:
+    name: Track upstream crate bumps
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      PR_NUMBER: ${{ github.event.inputs.pr || github.event.pull_request.number }}
+      # 本扩展包装的上游库：升它们就意味着可能要跟一个扩展版本。多个用空格分隔（例如 palette colorous）。
+      #
+      # The upstream crates this extension wraps: a bump usually means an extension release to follow.
+      # Space-separated when there is more than one.
+      UPSTREAM_CRATES: quantstats-rs
+    steps:
+      - name: Open a tracking issue when one of them moves
+        run: |
+          set -euo pipefail
+          pr="$PR_NUMBER"
+
+          # 只有机器人提的依赖 PR 才处理；手动 dispatch 一个人类 PR 时也在这里退出。
+          #
+          # Only Dependabot's dependency pull requests are handled; a manual dispatch of a human's PR
+          # stops here too.
+          author=$(gh pr view "$pr" --json author --jq '.author.login')
+          case "$author" in
+            dependabot\[bot\]|app/dependabot) ;;
+            *)
+              echo "PR #$pr is authored by $author, not Dependabot; nothing to track"
+              exit 0
+              ;;
+          esac
+
+          # 从 Cargo.lock 的 diff 里读版本变化：Dependabot 分组升级时标题里不一定有这个 crate 的名字，
+          # 而锁文件里 `name = "x"` 后面那几行的 -/+ version 才是准的。
+          #
+          # Read the versions out of the Cargo.lock diff: a grouped Dependabot pull request does not
+          # mention every crate in its title, while the -/+ version lines after `name = "x"` do.
+          gh pr diff "$pr" > pr.diff
+          python3 - "$UPSTREAM_CRATES" > changes.tsv <<'PY'
+          import re
+          import sys
+
+          crates = set(sys.argv[1].split())
+          lines = open("pr.diff", encoding="utf-8").read().splitlines()
+          found = {}
+
+          for index, line in enumerate(lines):
+              match = re.match(r'^\s*name = "([^"]+)"', line)
+              if not match or match.group(1) not in crates:
+                  continue
+              crate = match.group(1)
+              old = new = None
+              for follow in lines[index + 1:index + 6]:
+                  bump = re.match(r'^([-+])\s*version = "([^"]+)"', follow)
+                  if bump:
+                      if bump.group(1) == "-":
+                          old = bump.group(2)
+                      else:
+                          new = bump.group(2)
+              if old and new and old != new and crate not in found:
+                  found[crate] = (old, new)
+
+          for crate, (old, new) in found.items():
+              print(f"{crate}\t{old}\t{new}")
+          PY
+
+          if [ ! -s changes.tsv ]; then
+            echo "No upstream crate bump in PR #$pr"
+            exit 0
+          fi
+          cat changes.tsv
+
+          gh label create upstream-release --force --color 0e8a16 \
+            --description "上游包装库发版，需要跟一个扩展版本 / upstream crate moved"
+
+          while IFS=$'\t' read -r crate old new; do
+            [ -n "$crate" ] || continue
+
+            # 同一个 crate 的同一个目标版本只跟踪一次：Dependabot 重新推送（synchronize）会重跑本工作流。
+            #
+            # One issue per crate and target version: a Dependabot force-push re-runs this workflow.
+            title="跟踪上游发版：${crate} ${old} → ${new}"
+            number=$(gh issue list --label upstream-release --state open --limit 100 \
+                       --json number,title --jq '.[] | "\(.number)\t\(.title)"' \
+                     | awk -F'\t' -v t="$title" '$2 == t { print $1; exit }')
+            if [ -n "$number" ]; then
+              echo "issue #$number already tracks $crate $new"
+              continue
+            fi
+
+            cat > issue.md <<EOF
+          Dependabot 把 **${crate}** 从 **${old}** 升到 **${new}**（#${pr}）。
+
+          **${crate}** 是本扩展包装的上游库，升它通常意味着要跟一个扩展版本：
+
+          1. 看上游的 release notes / CHANGELOG，确认有没有影响 SQL 行为、数值或输出格式的变化；
+          2. 合并这条依赖 PR 之后跑 just test（sqllogictest 覆盖函数签名与数值）；
+          3. 需要发版就 just release_bump X.Y.Z → just release_tag X.Y.Z，再把 community-extension/description.yml 的 repo.ref 跟到新的发布提交（流程见该目录的 AGENTS.md）；
+          4. 扩展发出去之后关掉这个 issue；如果只是内部实现变化、不用跟版本，直接关掉并写一句原因。
+
+          PR: $(gh pr view "$pr" --json url --jq '.url')
+
+          ---
+
+          Dependabot bumped **${crate}** from **${old}** to **${new}** (#${pr}). **${crate}** is the upstream
+          library this extension wraps, so the bump usually means an extension release to follow: read its
+          release notes, merge the PR, run just test, cut a version, repoint the community registry ref,
+          then close this issue (or close it with a reason when no release is needed).
+          EOF
+
+            gh issue create --title "$title" --label upstream-release --body-file issue.md
+            echo "opened a tracking issue for $crate $new"
+          done < changes.tsv
