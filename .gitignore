@@ -10,7 +10,7 @@
 /build
 /configure
 /.idea/*
-!/.idea/icon.png
+!/.idea/icon.svg
 duckdb_unittest_tempdir
 /test/bin
 venv
