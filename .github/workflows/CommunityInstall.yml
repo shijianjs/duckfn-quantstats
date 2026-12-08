@@ -294,6 +294,7 @@ jobs:
           cat probe.tsv
 
           failed=0
+          ran=0
           {
             echo "每周一次，在最新的 DuckDB 上从社区仓库安装 \`duckfn_quantstats\` 并跑一条冒烟查询；这一次跑的是 **${version}**。"
             echo
@@ -302,20 +303,34 @@ jobs:
             while IFS=$'\t' read -r name conclusion job; do
               platform="${name#probe (}"
               platform="${platform%)}"
-              if [ "$conclusion" != "success" ]; then
-                failed=1
-                echo "| ${platform} | ❌ ${conclusion} | [job](${RUN_URL}/job/${job}) |"
-              else
-                echo "| ${platform} | ✅ | [job](${RUN_URL}/job/${job}) |"
-              fi
+              case "$conclusion" in
+                success)
+                  ran=1
+                  echo "| ${platform} | ✅ | [job](${RUN_URL}/job/${job}) |"
+                  ;;
+                cancelled|skipped)
+                  # 排队等 runner 太久会被 GitHub 直接取消，一步都没跑（steps 为空、时长正好十五分钟）。
+                  # 那不是「装不上」，不能记成失败，也不能凭它开 issue。
+                  #
+                  # GitHub cancels a job that sat in the runner queue too long — no step ran (empty
+                  # steps, ~15 minutes). That is not "the registry is broken" and must not open an issue.
+                  echo "| ${platform} | ⚠️ ${conclusion}（没排到 runner，未计失败） | [job](${RUN_URL}/job/${job}) |"
+                  ;;
+                *)
+                  failed=1
+                  echo "| ${platform} | ❌ ${conclusion} | [job](${RUN_URL}/job/${job}) |"
+                  ;;
+              esac
             done < probe.tsv
             echo
-            echo "多半是社区仓库还没为 ${version} 重建产物 ——"
-            echo "\`https://community-extensions.duckdb.org/v${version}/<platform>/duckfn_quantstats.duckdb_extension.gz\` 会 404，"
-            echo "也可能是某个平台的产物单独缺失。修法是发一个新版本、把社区注册表里的 \`repo.ref\` 跟上去"
-            echo "（见仓库里的 \`community-extension/AGENTS.md\`），合并后 main 上的构建会按最新版本重新部署。"
-            echo
-            echo "下一个周一重跑；安装恢复后本工作流会自动关掉这个 issue。"
+            if [ "$failed" -eq 1 ]; then
+              echo "多半是社区仓库还没为 ${version} 重建产物 ——"
+              echo "\`https://community-extensions.duckdb.org/v${version}/<platform>/duckfn_quantstats.duckdb_extension.gz\` 会 404，"
+              echo "也可能是某个平台的产物单独缺失。修法是发一个新版本、把社区注册表里的 \`repo.ref\` 跟上去"
+              echo "（见仓库里的 \`community-extension/AGENTS.md\`），合并后 main 上的构建会按最新版本重新部署。"
+              echo
+              echo "下一个周一重跑；安装恢复后本工作流会自动关掉这个 issue。"
+            fi
           } > body.md
 
           number=$(gh issue list --label community-install --state open --limit 100 \
@@ -334,10 +349,13 @@ jobs:
               gh issue create --title "$title" --body-file body.md --label community-install
               echo "opened a new issue"
             fi
-          else
-            # 全部平台通过：把监控留下的 open issue 都关掉 —— 它们描述的问题已经不存在了。
+          elif [ "$ran" -eq 1 ]; then
+            # 至少一个平台跑通了，且没有真实失败：把监控留下的 open issue 都关掉 —— 它们描述的问题
+            # 已经不存在了。被取消的平台不算数，但也不该让 issue 一直挂着。
             #
-            # Everything passes: close the issues this monitor left open, their problem is gone.
+            # At least one platform finished and nothing failed: close the issues this monitor left
+            # open, their problem is gone. A cancelled platform does not count either way, but it must
+            # not keep an issue alive forever.
             gh issue list --label community-install --state open --limit 100 \
               --json number,title --jq '.[] | "\(.number)\t\(.title)"' \
             | while IFS=$'\t' read -r number title; do
@@ -346,4 +364,6 @@ jobs:
                 gh issue close "$number" --reason completed
                 echo "closed issue #${number}"
               done
+          else
+            echo "no probe finished (every platform was cancelled); leaving the issue state alone"
           fi
